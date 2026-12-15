@@ -10,17 +10,31 @@ async function main() {
   type DownloadMetadata = {
     title: string;
     artist: string;
+    artists?: string[];
     album?: string;
+    album_uri?: string;
     album_artist?: string;
+    album_artists?: string[];
     track_number?: number;
     total_tracks?: number;
     disc_number?: number;
+    total_discs?: number;
     duration_ms?: number;
     art_url?: string;
     year?: string;
     date?: string;
+    original_date?: string;
     spotify_url?: string;
     explicit?: boolean;
+    isrc?: string;
+    composer?: string;
+    genre?: string;
+    label?: string;
+    copyright?: string;
+    bpm?: number;
+    key?: string;
+    comment?: string;
+    compilation?: boolean;
   };
 
   type CollectionKind = "playlist" | "album";
@@ -51,6 +65,147 @@ async function main() {
 
   function getSpotifyTrackUrl(uri: string): string {
     return `https://open.spotify.com/track/${uri.split(":").pop()}`;
+  }
+
+  const SPOTIFY_ID_RE = /^[0-9A-Za-z]{22}$/;
+  const PLACEHOLDER_ALBUM_RE = /^(album|álbum|playlist|track|faixa)\s+[0-9A-Za-z]{22}$/i;
+  const GENERIC_ALBUM_NAMES = new Set([
+    "album",
+    "álbum",
+    "unknown",
+    "desconhecido",
+    "unknown album",
+    "untitled",
+    "sem nome",
+    "sem título",
+    "no album",
+  ]);
+
+  const composerCache = new Map<string, string[]>();
+
+  function normalizeRoleName(value: unknown): string {
+    return String(value ?? "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .trim();
+  }
+
+  function isComposerRole(roleGroupName: unknown, roleName: unknown): boolean {
+    const rg = normalizeRoleName(roleGroupName);
+    const role = normalizeRoleName(roleName);
+    const groupOk = ["compos", "letra", "writ", "song", "autor"].some((k) => rg.includes(k));
+    const roleOk = ["compos", "letr", "writ", "author", "lyric"].some((k) => role.includes(k));
+    return groupOk || roleOk;
+  }
+
+  async function getTrackComposers(uri: string): Promise<string[]> {
+    const cached = composerCache.get(uri);
+    if (cached) return cached;
+
+    const definition = Spicetify.GraphQL.Definitions?.queryTrackCreditsGroupedModal;
+    if (!definition) {
+      composerCache.set(uri, []);
+      return [];
+    }
+
+    try {
+      const response = await Spicetify.GraphQL.Request(definition, { trackUri: uri, locale: "" });
+      const items = response?.data?.trackUnion?.creditsTrait?.contributors?.items ?? [];
+      const seen = new Set<string>();
+      const composers: string[] = [];
+      for (const item of items) {
+        const name = String(item?.name ?? "").trim();
+        if (!name) continue;
+        if (!isComposerRole(item?.roleGroup?.name, item?.role)) continue;
+        const key = name.toLocaleLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        composers.push(name);
+      }
+      composerCache.set(uri, composers);
+      return composers;
+    } catch {
+      // Credits are optional; don't fail the download.
+      composerCache.set(uri, []);
+      return [];
+    }
+  }
+
+  async function applySpotifyComposers(tracks: DownloadMetadata[], trackUris: string[]): Promise<void> {
+    const missing: Array<{ uri: string; track: DownloadMetadata }> = [];
+    for (let i = 0; i < tracks.length; i++) {
+      const track = tracks[i];
+      if (track.composer) continue;
+      const uri = trackUris[i] || track.spotify_url?.match(/track\/([A-Za-z0-9]+)/)?.[0];
+      const trackUri = uri?.startsWith("spotify:track:")
+        ? uri
+        : (track.spotify_url?.match(/([A-Za-z0-9]{22})/)?.[1] ? `spotify:track:${track.spotify_url!.match(/([A-Za-z0-9]{22})/)![1]}` : "");
+      if (!trackUri) continue;
+      missing.push({ uri: trackUri, track });
+    }
+
+    const concurrency = 6;
+    for (let start = 0; start < missing.length; start += concurrency) {
+      await Promise.all(
+        missing.slice(start, start + concurrency).map(async ({ uri, track }) => {
+          const composers = await getTrackComposers(uri);
+          if (composers.length) {
+            track.composer = composers.join(", ");
+          }
+        })
+      );
+    }
+  }
+
+  function isPlaceholderAlbumName(value: unknown): boolean {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text) return true;
+    if (SPOTIFY_ID_RE.test(text)) return true;
+    if (PLACEHOLDER_ALBUM_RE.test(text)) return true;
+    return GENERIC_ALBUM_NAMES.has(text.toLowerCase());
+  }
+
+  // Spotify returns copyright as { totalCount, items: [{ type, untyped, text }] }.
+  // The desktop client renders each item with a © / ℗ prefix derived from its
+  // type, exactly like the album page does, so do the same here.
+  function formatSpotifyCopyright(raw: any): string | undefined {
+    const lines: string[] = [];
+
+    const pushItem = (item: any) => {
+      const text = typeof item === "string" ? item.trim() : firstNonEmpty(item?.text);
+      if (!text) return;
+
+      if (typeof item === "string" || item?.untyped || !item?.type) {
+        lines.push(text);
+        return;
+      }
+
+      const type = String(item.type);
+      const body =
+        text
+          .replace(/^(\(C\)\s+)/i, "")
+          .replace(/^(\(P\)\s+)/i, "")
+          .replace(/^(©\s*)/, "")
+          .replace(/^(℗\s*)/, "")
+          .trim() || text;
+
+      if (type === "C" || type === "COPYRIGHT_TYPE_C") lines.push(`© ${body}`);
+      else if (type === "P" || type === "COPYRIGHT_TYPE_P") lines.push(`℗ ${body}`);
+      else lines.push(`(${type}) ${body}`);
+    };
+
+    if (typeof raw === "string") {
+      if (raw.trim()) lines.push(raw.trim());
+    } else if (Array.isArray(raw)) {
+      raw.forEach(pushItem);
+    } else if (raw && typeof raw === "object") {
+      const items = Array.isArray(raw.items) ? raw.items : [];
+      items.forEach(pushItem);
+    }
+
+    const unique = Array.from(new Set(lines.filter(Boolean)));
+    return unique.length ? unique.join("\n") : undefined;
   }
 
   function parseSpotifyUri(uri: string | undefined): Spicetify.URI | null {
@@ -93,6 +248,138 @@ async function main() {
     }
   }
 
+  function stripUndefined<T extends Record<string, any>>(value: T): T {
+    const result: Record<string, any> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) result[key] = entry;
+    }
+    return result as T;
+  }
+
+  function collectObjects(root: any, depth = 0, seen = new Set<any>()): any[] {
+    if (!root || typeof root !== "object" || depth > 8 || seen.has(root)) return [];
+    seen.add(root);
+
+    const collected: any[] = [root];
+    for (const value of Object.values(root)) {
+      if (Array.isArray(value)) {
+        for (const entry of value) collected.push(...collectObjects(entry, depth + 1, seen));
+      } else if (value && typeof value === "object") {
+        collected.push(...collectObjects(value, depth + 1, seen));
+      }
+    }
+    return collected;
+  }
+
+  function findTrackNode(response: any, uri: string): any | null {
+    const trackId = uri.split(":").pop();
+    const matches = collectObjects(response).filter((node) => {
+      const nodeUri = firstNonEmpty(node?.uri, node?.entityUri, node?.trackUri, node?.itemUri);
+      return !!nodeUri && (nodeUri === uri || (!!trackId && nodeUri.includes(trackId)));
+    });
+
+    return (
+      matches.find(
+        (node) =>
+          node?.albumOfTrack ||
+          node?.album ||
+          node?.trackDuration ||
+          node?.discNumber !== undefined ||
+          node?.trackNumber !== undefined
+      ) ??
+      matches[0] ??
+      null
+    );
+  }
+
+  function extractTrackMetadata(response: any, uri: string): Partial<DownloadMetadata> | null {
+    const node = findTrackNode(response, uri);
+    if (!node) return null;
+
+    const albumNode =
+      node?.albumOfTrack ??
+      node?.album ??
+      node?.albumV2?.data ??
+      node?.albumUnion?.data ??
+      null;
+    const artists = mapArtistNames(
+      node?.artists?.items ??
+        node?.artists ??
+        node?.firstArtist?.items ??
+        node?.identityTrait?.contributors?.items ??
+        node?.contributors?.items
+    );
+    const albumArtists = mapArtistNames(
+      albumNode?.artists?.items ??
+        albumNode?.artists ??
+        albumNode?.identityTrait?.contributors?.items
+    );
+    const releaseDate = firstNonEmpty(
+      albumNode?.date?.isoString,
+      albumNode?.releaseDate?.isoString,
+      albumNode?.releaseDate,
+      node?.releaseDate?.isoString,
+      node?.releaseDate,
+      node?.albumOfTrack?.date?.isoString
+    );
+    const artUrl =
+      getBestImageUrl(albumNode?.coverArt?.sources) ??
+      getBestImageUrl(albumNode?.coverArt?.image?.data?.sources) ??
+      getBestImageUrl(node?.visualIdentityTrait?.squareCoverImage?.image?.data?.sources);
+
+    const rawDuration = asNumber(
+      node?.trackDuration?.totalMilliseconds ??
+        node?.duration?.totalMilliseconds ??
+        node?.duration?.milliseconds ??
+        node?.duration
+    );
+    const durationMs =
+      rawDuration !== undefined && rawDuration > 0 && rawDuration < 1000
+        ? rawDuration * 1000
+        : rawDuration;
+
+    const title = firstNonEmpty(node?.name, node?.title, node?.identityTrait?.name);
+    const totalTracks = asNumber(
+      albumNode?.tracks?.totalCount ?? albumNode?.tracksV2?.totalCount ?? albumNode?.totalTracks
+    );
+    const totalDiscs = asNumber(
+      albumNode?.discs?.totalCount ??
+        albumNode?.discsV2?.totalCount ??
+        albumNode?.totalDiscs ??
+        node?.discCount
+    );
+
+    return stripUndefined({
+      title: title || undefined,
+      artist: artists.join(", ") || undefined,
+      artists: artists.length ? artists : undefined,
+      album:
+        firstNonEmpty(albumNode?.name, albumNode?.title, albumNode?.identityTrait?.name) ||
+        undefined,
+      album_uri: firstNonEmpty(albumNode?.uri, node?.albumOfTrack?.uri) || undefined,
+      album_artist: albumArtists.join(", ") || undefined,
+      album_artists: albumArtists.length ? albumArtists : undefined,
+      copyright: formatSpotifyCopyright(albumNode?.copyright),
+      track_number: asNumber(node?.trackNumber),
+      total_tracks: totalTracks,
+      disc_number: asNumber(node?.discNumber),
+      total_discs: totalDiscs,
+      duration_ms: durationMs,
+      art_url: artUrl,
+      date: releaseDate ? releaseDate.slice(0, 10) : undefined,
+      year: releaseDate ? releaseDate.slice(0, 4) : undefined,
+      spotify_url: getSpotifyTrackUrl(uri),
+      explicit: node?.contentRating?.label === "EXPLICIT" || node?.isExplicit === true,
+      isrc:
+        firstNonEmpty(
+          node?.externalIds?.isrc,
+          node?.external_ids?.isrc,
+          node?.isrc,
+          node?.albumOfTrack?.externalIds?.isrc
+        ) || undefined,
+    });
+  }
+
   async function getTrackMetadata(uri: string): Promise<DownloadMetadata> {
     // Fast path: if this is the currently playing track, use local Player data
     const item = Spicetify.Player.data?.item;
@@ -101,49 +388,111 @@ async function main() {
       const title = firstNonEmpty(item.name, meta.title, meta.name);
       if (!title) throw new Error("Could not fetch track title");
 
+      const artists = mapArtistNames(item.artists);
+      const albumArtists = firstNonEmpty(meta.album_artist_name) ? [meta.album_artist_name] : [];
+
       return {
         title,
-        artist: mapArtistNames(item.artists).join(", ") || firstNonEmpty(meta.artist_name, meta["artist_name:1"]),
+        artist: artists.join(", ") || firstNonEmpty(meta.artist_name, meta["artist_name:1"]),
+        artists: artists.length ? artists : undefined,
         album: item.album?.name ?? meta.album_title ?? "",
+        album_uri: firstNonEmpty(item.album?.uri, meta.album_uri) || undefined,
         album_artist: meta.album_artist_name ?? "",
+        album_artists: albumArtists.length ? albumArtists : undefined,
         track_number: asNumber(meta.album_track_number),
         total_tracks: asNumber(meta.album_track_count),
         disc_number: asNumber(meta.album_disc_number),
+        total_discs: asNumber(meta.album_disc_count),
         duration_ms: item.duration?.milliseconds,
         art_url: meta.image_xlarge_url ?? meta.image_large_url ?? meta.image_url,
         year: meta.album_release_year,
         date: meta.album_release_year,
         spotify_url: getSpotifyTrackUrl(uri),
         explicit: item.isExplicit,
+        isrc: firstNonEmpty(meta.isrc, meta.external_id) || undefined,
       };
     }
 
-    // For non-playing tracks, use Spicetify's internal GraphQL
-    if (!Spicetify.GraphQL.Definitions.getTrackName || !Spicetify.GraphQL.Definitions.queryTrackArtists) {
-      throw new Error("Track GraphQL definitions are unavailable");
+    // For non-playing tracks, try richer sources first so standalone
+    // downloads carry album, track number, duration and cover art.
+    const attempts: Array<() => Promise<any>> = [];
+    const platform = Spicetify.Platform as any;
+
+    if (typeof platform?.TrackAPI?.getTrack === "function") {
+      attempts.push(() => platform.TrackAPI.getTrack(uri));
     }
 
-    let nameRes: any, artistsRes: any;
-    try {
-      [nameRes, artistsRes] = await Promise.all([
-        Spicetify.GraphQL.Request(Spicetify.GraphQL.Definitions.getTrackName, { trackUri: uri, uri }),
-        Spicetify.GraphQL.Request(Spicetify.GraphQL.Definitions.queryTrackArtists, { trackUri: uri, uri, locale: "", includePrerelease: false }),
-      ]);
-    } catch (e: any) {
-      throw new Error(`Failed to fetch track metadata: ${e?.message ?? JSON.stringify(e)}`);
+    const getTrackDefinition = Spicetify.GraphQL.Definitions?.getTrack;
+    if (getTrackDefinition) {
+      attempts.push(() => Spicetify.GraphQL.Request(getTrackDefinition, { uri }));
+      attempts.push(() => Spicetify.GraphQL.Request(getTrackDefinition, { trackUri: uri, uri }));
     }
 
-    const trackUnion = artistsRes?.data?.trackUnion ?? nameRes?.data?.trackUnion;
-    const title = firstNonEmpty(nameRes?.data?.trackUnion?.name, trackUnion?.name, trackUnion?.title);
+    const decorateDefinition = Spicetify.GraphQL.Definitions?.decorateContextTracks;
+    if (decorateDefinition) {
+      attempts.push(() => Spicetify.GraphQL.Request(decorateDefinition, { uris: [uri], uri }));
+    }
+
+    let partial: Partial<DownloadMetadata> = {};
+    for (const attempt of attempts) {
+      try {
+        const response = await attempt();
+        const extracted = extractTrackMetadata(response, uri);
+        if (!extracted) continue;
+
+        partial = { ...partial, ...stripUndefined(extracted) };
+        if (partial.album && partial.track_number !== undefined && partial.duration_ms !== undefined) {
+          break;
+        }
+      } catch {
+        // Try the next metadata source.
+      }
+    }
+
+    // Guaranteed fallback for title/artist via Spicetify's GraphQL helpers.
+    if (!partial.title || !partial.artist) {
+      if (Spicetify.GraphQL.Definitions.getTrackName && Spicetify.GraphQL.Definitions.queryTrackArtists) {
+        try {
+          const [nameRes, artistsRes] = await Promise.all([
+            Spicetify.GraphQL.Request(Spicetify.GraphQL.Definitions.getTrackName, {
+              trackUri: uri,
+              uri,
+            }),
+            Spicetify.GraphQL.Request(Spicetify.GraphQL.Definitions.queryTrackArtists, {
+              trackUri: uri,
+              uri,
+              locale: "",
+              includePrerelease: false,
+            }),
+          ]);
+
+          const trackUnion = artistsRes?.data?.trackUnion ?? nameRes?.data?.trackUnion;
+          const fallbackTitle = firstNonEmpty(
+            nameRes?.data?.trackUnion?.name,
+            trackUnion?.name,
+            trackUnion?.title
+          );
+          const fallbackArtists = mapArtistNames(
+            trackUnion?.firstArtist?.items ?? trackUnion?.artists?.items ?? []
+          );
+
+          partial.title = partial.title || fallbackTitle;
+          partial.artist = partial.artist || fallbackArtists.join(", ");
+          partial.artists = partial.artists ?? (fallbackArtists.length ? fallbackArtists : undefined);
+        } catch {
+          // Ignore and rely on the caller to surface a clear error.
+        }
+      }
+    }
+
+    const title = firstNonEmpty(partial.title);
     if (!title) throw new Error("Could not fetch track title");
 
-    const firstArtist = trackUnion?.firstArtist?.items ?? trackUnion?.artists?.items ?? [];
-    const artist = mapArtistNames(firstArtist).join(", ");
-
     return {
+      ...partial,
       title,
-      artist,
-      spotify_url: getSpotifyTrackUrl(uri),
+      artist: firstNonEmpty(partial.artist),
+      spotify_url: partial.spotify_url ?? getSpotifyTrackUrl(uri),
     };
   }
 
@@ -177,10 +526,16 @@ async function main() {
     return {
       title,
       artist: artists.join(", "),
+      artists: artists.length ? artists : undefined,
       album: album?.name ?? itemV3?.identityTrait?.contentHierarchyParent?.identityTrait?.name,
+      album_uri: firstNonEmpty(album?.uri) || undefined,
       album_artist: albumArtists?.join(", "),
+      album_artists: albumArtists?.length ? albumArtists : undefined,
+      copyright: formatSpotifyCopyright(album?.copyright),
       track_number: itemV2?.trackNumber,
+      total_tracks: album?.tracks?.totalCount,
       disc_number: itemV2?.discNumber,
+      total_discs: album?.discs?.totalCount,
       duration_ms:
         itemV2?.trackDuration?.totalMilliseconds ??
         (itemV3?.consumptionExperienceTrait?.duration?.seconds
@@ -191,6 +546,7 @@ async function main() {
       date: releaseDate?.slice(0, 10),
       spotify_url: getSpotifyTrackUrl(uri),
       explicit: itemV2?.contentRating?.label === "EXPLICIT",
+      isrc: firstNonEmpty(itemV2?.externalIds?.isrc, itemV2?.isrc) || undefined,
     };
   }
 
@@ -246,6 +602,8 @@ async function main() {
       }
     }
 
+    await applyAlbumCopyrights(tracks);
+    await applySpotifyComposers(tracks, trackUris);
     return { kind: "playlist", uri, name: playlistName, tracks, skipped };
   }
 
@@ -291,6 +649,11 @@ async function main() {
       offset += items.length;
     }
 
+    await applyAlbumCopyrights(tracks);
+    await applySpotifyComposers(tracks, tracks.map((t) => {
+      const id = t.spotify_url?.match(/track\/([A-Za-z0-9]+)/)?.[1];
+      return id ? `spotify:track:${id}` : "";
+    }));
     return { kind: "playlist", uri, name: playlistName, tracks, skipped };
   }
 
@@ -312,7 +675,9 @@ async function main() {
       album?.title,
       album?.metadata?.name,
       album?.identityTrait?.name,
-      `Album ${uri.split(":").pop()}`
+      // The service prefixes album folders with "Album ", so returning the
+      // bare id here avoids "Album Album <id>" when metadata is missing.
+      uri.split(":").pop()
     );
   }
 
@@ -428,36 +793,146 @@ async function main() {
     const albumArtists = getAlbumArtists(album);
     const releaseDate = getAlbumReleaseDate(album);
 
+    const totalDiscs = asNumber(
+      album?.discs?.totalCount ?? album?.discsV2?.totalCount ?? album?.totalDiscs
+    );
+
     return {
       title,
       artist: artists.join(", "),
+      artists: artists.length ? artists : undefined,
       album: firstNonEmpty(album?.name, album?.title, album?.identityTrait?.name),
+      album_uri: firstNonEmpty(album?.uri) || undefined,
       album_artist: albumArtists.join(", "),
+      album_artists: albumArtists.length ? albumArtists : undefined,
+      copyright: formatSpotifyCopyright(album?.copyright),
       track_number: asNumber(track?.trackNumber ?? item?.trackNumber),
       total_tracks: totalTracks,
       disc_number: asNumber(track?.discNumber ?? item?.discNumber),
+      total_discs: totalDiscs,
       duration_ms: asNumber(track?.trackDuration?.totalMilliseconds ?? track?.duration?.totalMilliseconds ?? track?.duration?.milliseconds),
       art_url: getAlbumArtUrl(album),
       year: releaseDate.slice(0, 4) || undefined,
       date: releaseDate.slice(0, 10) || undefined,
       spotify_url: getSpotifyTrackUrl(uri),
       explicit: track?.contentRating?.label === "EXPLICIT" || track?.isExplicit === true,
+      isrc: firstNonEmpty(track?.externalIds?.isrc, track?.isrc) || undefined,
     };
   }
 
-  async function requestAlbumPage(uri: string, offset: number): Promise<any> {
+  async function fetchAlbumMetadata(uri: string): Promise<any | null> {
+    if (!uri) return null;
+
     const definitions = [
-      Spicetify.GraphQL.Definitions.queryAlbumTracks,
-      Spicetify.GraphQL.Definitions.getAlbumNameAndTracks,
       Spicetify.GraphQL.Definitions.getAlbum,
-      Spicetify.GraphQL.Definitions.queryAlbumTrackUris,
+      Spicetify.GraphQL.Definitions.getAlbumNameAndTracks,
     ].filter(Boolean);
+
+    for (const definition of definitions) {
+      try {
+        const response = await Spicetify.GraphQL.Request(definition, {
+          uri,
+          albumUri: uri,
+          offset: 0,
+          limit: 1,
+          locale: Spicetify.Locale?.getLocale?.() ?? "",
+        });
+        if (response?.errors) continue;
+
+        const album = getAlbumRoot(response);
+        const name = firstNonEmpty(album?.name, album?.title, album?.identityTrait?.name);
+        if ((name && !isPlaceholderAlbumName(name)) || album?.copyright) {
+          return album;
+        }
+      } catch {
+        // Try the next definition.
+      }
+    }
+
+    return null;
+  }
+
+  function applyAlbumMetadata(metadata: DownloadMetadata, album: any): DownloadMetadata {
+    if (!album) return metadata;
+
+    const albumName = firstNonEmpty(album?.name, album?.title, album?.identityTrait?.name);
+    if (albumName && !isPlaceholderAlbumName(albumName)) {
+      metadata.album = albumName;
+    }
+
+    const albumArtists = getAlbumArtists(album);
+    if (albumArtists.length) {
+      metadata.album_artist = albumArtists.join(", ");
+      metadata.album_artists = albumArtists;
+    }
+
+    const releaseDate = getAlbumReleaseDate(album);
+    if (releaseDate) {
+      metadata.date = releaseDate.slice(0, 10);
+      metadata.year = releaseDate.slice(0, 4);
+    }
+
+    const artUrl = getAlbumArtUrl(album);
+    if (artUrl) metadata.art_url = artUrl;
+
+    const copyright = formatSpotifyCopyright(album?.copyright);
+    if (copyright) metadata.copyright = copyright;
+
+    metadata.album_uri = firstNonEmpty(album?.uri) || metadata.album_uri;
+    return metadata;
+  }
+
+  async function applyAlbumCopyrights(tracks: DownloadMetadata[]): Promise<void> {    const pending = new Map<string, DownloadMetadata[]>();
+    for (const track of tracks) {
+      if (!track.album_uri || track.copyright) continue;
+      const list = pending.get(track.album_uri) ?? [];
+      list.push(track);
+      pending.set(track.album_uri, list);
+    }
+
+    const uris = Array.from(pending.keys());
+    const concurrency = 6;
+    for (let start = 0; start < uris.length; start += concurrency) {
+      await Promise.all(
+        uris.slice(start, start + concurrency).map(async (albumUri) => {
+          const album = await fetchAlbumMetadata(albumUri);
+          if (!album) return;
+          const copyright = formatSpotifyCopyright(album?.copyright);
+          if (!copyright) return;
+          for (const track of pending.get(albumUri) ?? []) {
+            track.copyright = copyright;
+          }
+        })
+      );
+    }
+  }
+
+  async function requestAlbumPage(uri: string, offset: number): Promise<any> {
+    // getAlbum carries the album-level identity and copyrights, but it is not
+    // paginated: use it for the first page only, then fall back to the
+    // track-list queries for the remaining pages.
+    const definitions = (
+      offset === 0
+        ? [
+            Spicetify.GraphQL.Definitions.getAlbum,
+            Spicetify.GraphQL.Definitions.getAlbumNameAndTracks,
+            Spicetify.GraphQL.Definitions.queryAlbumTracks,
+            Spicetify.GraphQL.Definitions.queryAlbumTrackUris,
+          ]
+        : [
+            Spicetify.GraphQL.Definitions.queryAlbumTracks,
+            Spicetify.GraphQL.Definitions.getAlbumNameAndTracks,
+            Spicetify.GraphQL.Definitions.getAlbum,
+            Spicetify.GraphQL.Definitions.queryAlbumTrackUris,
+          ]
+    ).filter(Boolean);
 
     if (definitions.length === 0) {
       throw new Error("Album GraphQL definitions are unavailable");
     }
 
     let lastError: unknown;
+    let fallback: any = null;
     for (const definition of definitions) {
       try {
         const response = await Spicetify.GraphQL.Request(definition, {
@@ -468,14 +943,22 @@ async function main() {
           locale: Spicetify.Locale?.getLocale?.() ?? "",
         });
 
-        if (!response?.errors && extractAlbumTrackItems(response).length > 0) {
+        if (response?.errors || extractAlbumTrackItems(response).length === 0) {
+          continue;
+        }
+
+        const album = getAlbumRoot(response);
+        const name = firstNonEmpty(album?.name, album?.title, album?.identityTrait?.name);
+        if (name && !isPlaceholderAlbumName(name)) {
           return response;
         }
+        if (!fallback) fallback = response;
       } catch (error) {
         lastError = error;
       }
     }
 
+    if (fallback) return fallback;
     if (lastError instanceof Error) throw lastError;
     throw new Error("No album tracks returned");
   }
@@ -483,17 +966,33 @@ async function main() {
   async function getAlbumTracks(uri: string): Promise<CollectionDownload> {
     let offset = 0;
     let totalCount: number | undefined;
-    let albumName = `Album ${uri.split(":").pop()}`;
+    let albumName = uri.split(":").pop() ?? "Álbum";
+    let albumMetadata: any = null;
     let skipped = 0;
     const tracks: DownloadMetadata[] = [];
     const seenUris = new Set<string>();
 
     while (totalCount === undefined || offset < totalCount) {
       const response = await requestAlbumPage(uri, offset);
-      const album = getAlbumRoot(response);
+      const pageAlbum = getAlbumRoot(response);
       const items = extractAlbumTrackItems(response);
-      if (offset === 0) albumName = getAlbumName(response, uri);
-      totalCount = getAlbumTotalCount(response, items.length);
+      if (offset === 0) {
+        albumMetadata = (await fetchAlbumMetadata(uri)) ?? pageAlbum;
+        const resolvedName = firstNonEmpty(
+          albumMetadata?.name,
+          albumMetadata?.title,
+          albumMetadata?.identityTrait?.name,
+          getAlbumName(response, uri)
+        );
+        if (resolvedName && !isPlaceholderAlbumName(resolvedName)) {
+          albumName = resolvedName;
+        }
+      }
+      const album = albumMetadata ?? pageAlbum;
+      totalCount =
+        getAlbumTotalCount(response, items.length) ??
+        asNumber(album?.tracksV2?.totalCount ?? album?.tracks?.totalCount) ??
+        (items.length || undefined);
 
       for (const item of items) {
         const trackUri = getTrackUriFromAlbumItem(item);
@@ -504,15 +1003,16 @@ async function main() {
         if (!metadata && trackUri) {
           try {
             metadata = await getTrackMetadata(trackUri);
-            metadata.album = metadata.album || albumName;
-            metadata.total_tracks = metadata.total_tracks ?? totalCount;
           } catch {
             metadata = null;
           }
         }
 
         if (metadata) {
-          metadata.album = metadata.album || albumName;
+          applyAlbumMetadata(metadata, album);
+          if (!metadata.album || isPlaceholderAlbumName(metadata.album)) {
+            metadata.album = albumName;
+          }
           metadata.total_tracks = metadata.total_tracks ?? totalCount;
           tracks.push(metadata);
         } else {
@@ -524,6 +1024,11 @@ async function main() {
       offset += items.length;
     }
 
+    await applyAlbumCopyrights(tracks);
+    await applySpotifyComposers(tracks, tracks.map((t) => {
+      const id = t.spotify_url?.match(/track\/([A-Za-z0-9]+)/)?.[1];
+      return id ? `spotify:track:${id}` : "";
+    }));
     return { kind: "album", uri, name: albumName, tracks, skipped };
   }
 
@@ -548,6 +1053,14 @@ async function main() {
       Spicetify.showNotification("Fetching track info...", false, 2000);
 
       const metadata = await getTrackMetadata(trackUri);
+      if (metadata.album_uri) {
+        const album = await fetchAlbumMetadata(metadata.album_uri);
+        if (album) applyAlbumMetadata(metadata, album);
+      }
+      if (!metadata.composer) {
+        const composers = await getTrackComposers(trackUri);
+        if (composers.length) metadata.composer = composers.join(", ");
+      }
 
       const label = metadata.artist ? `${metadata.artist} - ${metadata.title}` : metadata.title;
       Spicetify.showNotification(`Downloading: ${label}...`, false, 3000);
@@ -644,6 +1157,7 @@ async function main() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          kind: collection.kind,
           playlist: { uri: collection.uri, name: collection.name },
           tracks: collection.tracks,
         }),
