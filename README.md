@@ -79,7 +79,7 @@ uv run python companion-service.py --output ~/Downloads/Music --prefer-video --p
 
 Playlist and album downloads are saved in a collection-specific subfolder under the configured output directory. Use `--playlist-workers 1` for serial collection downloads, `--playlist-workers 3` for faster collection downloads that seem to work fine in testing, or a positive `--playlist-delay` only if you need extra throttling.
 
-See [COMPANION.md](COMPANION.md) for autostart setup (systemd, launchd, Task Scheduler).
+See [COMPANION.md](https://github.com/secaicandido/privado-spotify-downloader/blob/main/COMPANION.md) for autostart setup (systemd, launchd, Task Scheduler).
 
 ### Without Companion Service
 

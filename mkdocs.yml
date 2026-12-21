@@ -1,0 +1,47 @@
+site_name: Spicetify Song Downloader
+site_description: Spicetify extension that adds download options to Spotify's context menus, backed by a lightweight companion service using yt-dlp.
+site_url: https://secaicandido.github.io/privado-spotify-downloader/
+repo_url: https://github.com/secaicandido/privado-spotify-downloader
+repo_name: secaicandido/privado-spotify-downloader
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: green
+      accent: lime
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: green
+      accent: lime
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+    - toc.integrate
+  icon:
+    repo: fontawesome/brands/github
+
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Companion service: COMPANION.md
+  - Architecture: ARCHITECTURE.md
